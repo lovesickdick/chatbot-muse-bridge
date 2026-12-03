@@ -20,16 +20,23 @@
      "ownerOpenId": "...", "botOpenId": "..."}
     后两个可省：填了才启用群聊 @ 处理（ownerOpenId = 你自己的 open_id，
     botOpenId = 本应用机器人的 open_id），不填则只处理私聊。
+    v1.3 起 ownerOpenId 还用于私聊白名单：填了则只处理机主本人的
+    私聊，其他人跳过；不填则私聊全部处理（旧行为），启动时警告。
     domain 可省，默认 feishu（中国版 open.feishu.cn）；
     lark = 国际版 open.larksuite.com。两套系统不能混用。
     文件权限应为 0600。凭证值绝不打进日志，绝不写到别处。
     没有凭证时 daemon 直接退出（exit 2），不碰网络，不假装连接。
 
-范围（v1.2）：私聊（chat_type=p2p）全处理；群聊只处理「用户本人
+范围（v1.3，2026-12-03）：私聊（chat_type=p2p）只处理机主本人，
+    条件是凭证里填了 ownerOpenId；未填时保持旧行为（全部处理），
+    启动日志会警告。群聊只处理「用户本人
     @ 机器人」的消息（2026-11-23 用户催办后加），其他成员的消息、
     没 @ 机器人的群消息一律跳过并记日志。机器人自己的消息
     （sender_type=app）跳过，防止自问自答。收到用户消息后先点一个
     👍 再等 worker 回复（2026-11-23 用户说“你定吧”后定为加、用 👍）。
+    outbox 发送失败按 5 秒、15 秒退避重试，最多 3 次；inbox 里
+    30 分钟无人认领、无 outbox/sent 记录的消息移到 expired/，
+    迟到的回复不再发出。
 文字先行。图片/文件/音频/视频用 message_resource 下载到 media/incoming/
     供 worker 直接看；下载失败只记原因，不编造内容。
 日志只记消息长度和消息 ID，不记正文，不记凭证。
@@ -51,6 +58,7 @@ INBOX = os.path.join(ROOT, 'inbox')
 OUTBOX = os.path.join(ROOT, 'outbox')
 PROCESSING = os.path.join(ROOT, 'processing')
 SENT = os.path.join(ROOT, 'sent')
+EXPIRED = os.path.join(ROOT, 'expired')
 LOGS = os.path.join(ROOT, 'logs')
 MEDIA = os.path.join(ROOT, 'media', 'incoming')
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
@@ -60,6 +68,10 @@ PID_PATH = os.path.join(STATE, 'daemon.pid')
 
 CHUNK_LIMIT = 4000
 OUTBOX_MAX_ATTEMPTS = 3
+# v1.3：发送失败的退避间隔（秒），按第 1、2 次失败依次取用。
+OUTBOX_BACKOFF_SECONDS = (5, 15)
+# v1.3：inbox 无人认领的过期时间（秒），30 分钟。
+INBOX_EXPIRY_SECONDS = 30 * 60
 
 STARTED_AT = time.strftime('%Y-%m-%dT%H:%M:%S%z')
 STOP = threading.Event()
@@ -417,10 +429,10 @@ def build_event_handler(transport):
             if sender_type == 'app':
                 return  # 机器人自己的消息，跳过防自问自答
             chat_type = getattr(payload.message, 'chat_type', None)
+            sender_id = getattr(payload.sender, 'sender_id', None)
+            sender_open = getattr(sender_id, 'open_id', None) if sender_id else None
             if chat_type == 'group':
                 # v1.1 群聊：只处理「用户本人 @ 机器人」的消息，其余跳过
-                sender_id = getattr(payload.sender, 'sender_id', None)
-                sender_open = getattr(sender_id, 'open_id', None) if sender_id else None
                 mentions = getattr(payload.message, 'mentions', None) or []
                 bot_mentioned = any(
                     getattr(getattr(m, 'id', None), 'open_id', None) == BOT_OPEN_ID
@@ -430,6 +442,13 @@ def build_event_handler(transport):
                     log_line('群消息跳过（本人=%s，@机器人=%s）%s' % (
                         sender_open == USER_OPEN_ID, bot_mentioned,
                         getattr(payload.message, 'message_id', '')))
+                    return
+            elif chat_type == 'p2p':
+                # v1.3 私聊白名单：填了 ownerOpenId 时只处理机主本人，
+                # 其他人跳过、不写 inbox；未填时保持旧行为（全部处理）。
+                if USER_OPEN_ID and sender_open != USER_OPEN_ID:
+                    log_line('私聊跳过（非机主）%s' % (
+                        getattr(payload.message, 'message_id', ''),))
                     return
             elif chat_type != 'p2p':
                 log_line('非私聊消息（chat_type=%s），跳过 %s' % (
@@ -466,6 +485,45 @@ def build_event_handler(transport):
 # ---------------------------------------------------------------- outbox
 # 1 秒一轮。先认领到 processing/ 再发，防多轮重叠重复发。
 
+def expire_stale_inbox():
+    """v1.3：把 30 分钟无人认领的 inbox 移到 expired/，迟到的回复不再发。
+    有对应 outbox/processing/sent 记录的不动（回复正在发或已发完）。"""
+    try:
+        names = [n for n in os.listdir(INBOX) if n.endswith('.json')]
+    except FileNotFoundError:
+        return
+    now = time.time()
+    os.makedirs(EXPIRED, exist_ok=True)
+    for name in names:
+        inbox_file = os.path.join(INBOX, name)
+        try:
+            age = now - os.path.getmtime(inbox_file)
+        except OSError:
+            continue
+        if age < INBOX_EXPIRY_SECONDS:
+            continue
+        base = name[:-5]
+        if (os.path.exists(os.path.join(OUTBOX, name))
+                or os.path.exists(os.path.join(PROCESSING, name))
+                or os.path.exists(os.path.join(SENT, name))):
+            continue
+        try:
+            os.rename(inbox_file, os.path.join(EXPIRED, name))
+            log_line('inbox 过期，已移到 expired/：%s（%.0f 分钟无人认领）' % (
+                base, age / 60.0))
+        except OSError as e:
+            log_line('inbox 过期移动失败 %s：%s' % (base, e))
+
+
+def expire_loop():
+    """v1.3：每 60 秒扫一轮过期 inbox。"""
+    while not STOP.is_set():
+        try:
+            expire_stale_inbox()
+        except Exception as e:
+            log_line('过期清理出错：%s' % e)
+        STOP.wait(60.0)
+
 def archive(claimed_path, name, job):
     atomic_write_json(os.path.join(SENT, name), job, 0o644)
     try:
@@ -497,6 +555,20 @@ def process_outbox(transport):
         attempts = (job.get('_attempts') or 0) + 1
         kind = job.get('kind') or 'text'
         chat_id = job.get('chat_id')
+        # v1.3 退避：未到下次重试时间先放回 outbox，不占本轮发送。
+        next_retry_at = job.get('_next_retry_at') or 0
+        if isinstance(next_retry_at, (int, float)) and time.time() < next_retry_at:
+            try:
+                os.rename(claimed, outbox_file)
+            except OSError:
+                pass
+            continue
+        # v1.3：原 inbox 已过期（移到 expired/），迟到的回复不再发。
+        if os.path.exists(os.path.join(EXPIRED, reply_to + '.json')):
+            archive(claimed, name, dict(job, status='expired',
+                                        error='inbox expired after 30m, reply not sent'))
+            log_line('outbox %s 的 inbox 已过期，不发，已归档' % reply_to)
+            continue
         try:
             if kind in ('text', 'markdown'):
                 # 飞书机器人回复没有独立 markdown 类型，markdown 按 text 发
@@ -541,12 +613,17 @@ def process_outbox(transport):
             if attempts >= OUTBOX_MAX_ATTEMPTS:
                 archive(claimed, name, dict(job, status='failed', error=str(e)[:200]))
             else:
+                # v1.3 退避：第 1 次失败后等 5 秒、第 2 次失败后等 15 秒再试，
+                # 最多仍为 3 次；_next_retry_at 未到时本轮跳过、不立即重发。
+                delay = OUTBOX_BACKOFF_SECONDS[attempts - 1]
                 job['_attempts'] = attempts
+                job['_next_retry_at'] = time.time() + delay
                 atomic_write_json(claimed, job, 0o644)
                 try:
                     os.rename(claimed, outbox_file)
                 except OSError:
                     pass
+                log_line('发回失败，%d 秒后重试 reply_to=%s' % (delay, reply_to))
 
 
 def outbox_loop(transport):
@@ -577,7 +654,7 @@ def heartbeat_loop():
 
 def main():
     setup_logging()
-    for d in (STATE, INBOX, OUTBOX, PROCESSING, SENT, LOGS, MEDIA):
+    for d in (STATE, INBOX, OUTBOX, PROCESSING, SENT, EXPIRED, LOGS, MEDIA):
         os.makedirs(d, exist_ok=True)
 
     try:
@@ -621,8 +698,11 @@ def main():
     app_id, app_secret, domain, owner_open_id, bot_open_id = creds
     global USER_OPEN_ID, BOT_OPEN_ID
     USER_OPEN_ID, BOT_OPEN_ID = owner_open_id, bot_open_id
-    log_line('daemon 启动 pid=%s（v1.2，凭证已读到，不显示内容，domain=%s，群聊@=%s）' % (
-        os.getpid(), domain, '开' if (USER_OPEN_ID and BOT_OPEN_ID) else '关（未配 ownerOpenId/botOpenId）'))
+    log_line('daemon 启动 pid=%s（v1.3，凭证已读到，不显示内容，domain=%s，群聊@=%s，私聊白名单=%s）' % (
+        os.getpid(), domain, '开' if (USER_OPEN_ID and BOT_OPEN_ID) else '关（未配 ownerOpenId/botOpenId）',
+        '开' if USER_OPEN_ID else '关（未配 ownerOpenId，全部处理）'))
+    if not USER_OPEN_ID:
+        log_line('警告：未配 ownerOpenId，私聊白名单未启用，任何人私聊机器人都会被处理，请尽快配置 ownerOpenId')
 
     try:
         import lark_oapi as lark
@@ -660,6 +740,7 @@ def main():
 
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=outbox_loop, args=(transport,), daemon=True).start()
+    threading.Thread(target=expire_loop, daemon=True).start()
 
     def _stop(signum, frame):
         log_line('收到信号 %s，退出' % signum)

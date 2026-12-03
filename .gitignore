@@ -20,6 +20,7 @@ feishu/inbox/
 feishu/outbox/
 feishu/processing/
 feishu/sent/
+feishu/expired/
 feishu/media/
 feishu/.venv/
 feishu/__pycache__/

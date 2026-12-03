@@ -6,7 +6,8 @@ daemon 只做搬运：收到的消息写成 `inbox/<message_id>.json`，Muse 侧
 
 ## 处理范围
 
-- **私聊（p2p）**：全部处理。
+- **私聊（p2p）**：v1.3 起，凭证里填了 `ownerOpenId` 时只处理机主本人的私聊，
+  其他人跳过、不写 inbox 并记日志；未填时保持旧行为（全部处理），启动日志会警告。
 - **群聊**：只处理「机主本人 @ 机器人」的消息。其他成员的消息、没有 @ 机器人的
   群消息一律跳过。需要在凭证里配 `ownerOpenId` 和 `botOpenId` 才启用（见下）。
 - 机器人自己发的消息跳过，防自问自答。
@@ -17,15 +18,25 @@ daemon 只做搬运：收到的消息写成 `inbox/<message_id>.json`，Muse 侧
 
 | 文件 | 作用 |
 | --- | --- |
-| `daemon.py` | 长连接收消息 + outbox 发送（1 秒一轮），自带单实例保护与心跳 |
-| `keepalive.sh` | daemon 死了就拉起来（setsid 分离会话）；没有凭证文件时直接退出 |
+| `daemon.py` | 长连接收消息 + outbox 发送（1 秒一轮），自带单实例保护与心跳；v1.3 起发送失败按 5 秒、15 秒退避重试，inbox 30 分钟无人认领移到 `expired/` |
+| `keepalive.sh` | daemon 死了就拉起来（setsid 分离会话）；没有凭证文件时直接退出；v1.3 起判活核对 `/proc/<pid>/cmdline`（须含 feishu 和 daemon.py），不只看 pid |
 | `hook-poll.sh` | 给 Muse 的 hook 用：保活 + 发现 inbox 新消息时唤醒 worker |
 | `requirements.txt` | `lark-oapi>=1.4`、`requests` |
 | `state/credentials.json` | 凭证（权限 0600，已被 .gitignore 排除，绝不入库） |
 | `state/credentials.example.json` | 凭证格式示例 |
 
 运行时目录（均已 gitignore）：`inbox/`、`outbox/`、`processing/`、`sent/`、
-`media/`、`logs/`、`.venv/`。
+`expired/`、`media/`、`logs/`、`.venv/`。
+
+## 更新（v1.3，2026-12-03）
+
+- 私聊白名单：填了 `ownerOpenId` 时只处理机主本人的私聊，其他人跳过；未填时
+  保持旧行为，启动日志警告。
+- 保活判活：`keepalive.sh` 不再只看 pid，改为核对 `/proc/<pid>/cmdline`，
+  须同时含 feishu 和 daemon.py（防 pid 复用误判）。
+- 发送退避与过期：outbox 发送失败按 5 秒、15 秒退避重试，最多 3 次；
+  inbox 里 30 分钟无人认领、无 outbox/sent 记录的消息移到 `expired/`，
+  迟到的回复不再发出。
 
 ## 部署
 
@@ -44,7 +55,7 @@ bash keepalive.sh                  # 拉起 daemon，之后靠 hook 或手动保
   并订阅事件 `im.message.receive_v1`。
 - `domain`：`feishu`（中国版 open.feishu.cn，默认）或 `lark`（国际版）。两套不能混用。
 - `ownerOpenId`（可选）：你自己在**本应用**维度下的 open_id。填了才处理群聊里你
-  @ 机器人的消息。
+  @ 机器人的消息；v1.3 起还用于私聊白名单（只处理机主本人的私聊）。
 - `botOpenId`（可选）：本应用机器人的 open_id，用来判定群消息有没有 @ 到机器人。
 
 open_id 是应用维度的：同一个人在不同应用下 open_id 不同，别拿别的应用的来填。
@@ -59,7 +70,7 @@ botOpenId 可在飞书开放平台应用页或机器人资料里查。
 - SDK 回调给的对象是 `P2ImMessageReceiveV1`，`sender` / `message` 在 `.event`
   里，直接读 `data.sender` 会抛 AttributeError 且消息丢失（飞书不会重发）。
 - 单实例判活不能只看 pid：pid 会被无关进程复用，daemon 额外核对了
-  `/proc/<pid>/cmdline`。
+  `/proc/<pid>/cmdline`；v1.3 起 `keepalive.sh` 也做同样核对。
 
 ## 出处与致谢
 

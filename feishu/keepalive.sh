@@ -29,12 +29,17 @@ if [ -f "$LAST_START" ]; then
 fi
 
 # 心跳新鲜（90 秒内）且 pid 还活着 -> 不用管
+# v1.3：只 kill -0 判活不够，pid 可能被无关进程复用（钉钉桥 2026-11-30
+# 实测教训），须再核对 /proc/<pid>/cmdline 里同时有 feishu 和 daemon.py。
 HB="$STATE/heartbeat.json"
 if [ -f "$HB" ]; then
   HB_AGE=$(python3 -c "import time,os; print(int(time.time()-os.path.getmtime('$HB')))" 2>/dev/null || echo 9999)
   PID=$(python3 -c "import json; print(json.load(open('$HB')).get('pid',''))" 2>/dev/null || echo "")
   if [ "$HB_AGE" -lt 90 ] && [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-    exit 0
+    CMDLINE=$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null || echo "")
+    case "$CMDLINE" in
+      *feishu*daemon.py*) exit 0 ;;
+    esac
   fi
 fi
 
